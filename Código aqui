@@ -1,0 +1,208 @@
+
+// === moderation-bot/src/models/Warning.ts ===
+import mongoose, { Schema } from 'mongoose';
+const WarningSchema = new Schema({
+  guildId: String,
+  userId: String,
+  moderatorId: String,
+  reason: { type: String, default: 'Sem motivo' },
+  createdAt: { type: Date, default: Date.now }
+});
+export default mongoose.models.Warning || mongoose.model('Warning', WarningSchema);
+
+// === moderation-bot/src/models/Mute.ts ===
+import mongoose, { Schema } from 'mongoose';
+const MuteSchema = new Schema({
+  guildId: String,
+  userId: String,
+  moderatorId: String,
+  expiresAt: Date,
+  reason: { type: String, default: 'Sem motivo' },
+  createdAt: { type: Date, default: Date.now }
+});
+export default mongoose.models.Mute || mongoose.model('Mute', MuteSchema);
+
+// === moderation-bot/src/commands/warn.ts ===
+import { SlashCommandBuilder } from 'discord.js';
+import WarningModel from '../models/Warning';
+export const data = new SlashCommandBuilder()
+  .setName('warn')
+  .setDescription('Adiciona um aviso')
+  .addUserOption(o => o.setName('target').setDescription('Membro').setRequired(true))
+  .addStringOption(o => o.setName('reason').setDescription('Motivo'));
+export async function execute(interaction: any) {
+  if (!interaction.memberPermissions?.has('KickMembers')) return interaction.reply({ content: 'Sem permissão.', ephemeral: true });
+  const user = interaction.options.getUser('target', true);
+  const reason = interaction.options.getString('reason') ?? 'Sem motivo';
+  await WarningModel.create({ guildId: interaction.guildId, userId: user.id, moderatorId: interaction.user.id, reason });
+  await interaction.reply({ content: `Aviso aplicado em ${user.tag}`, ephemeral: true });
+}
+
+// === moderation-bot/src/commands/mute.ts ===
+import { SlashCommandBuilder } from 'discord.js';
+import ms from 'ms';
+import MuteModel from '../models/Mute';
+export const dataMute = new SlashCommandBuilder()
+  .setName('mute')
+  .setDescription('Silencia um membro')
+  .addUserOption(o => o.setName('target').setDescription('Membro').setRequired(true))
+  .addStringOption(o => o.setName('duration').setDescription('Ex: 10m').setRequired(true))
+  .addStringOption(o => o.setName('reason').setDescription('Motivo'));
+export async function executeMute(interaction: any) {
+  if (!interaction.memberPermissions?.has('ModerateMembers')) return interaction.reply({ content: 'Sem permissão.', ephemeral: true });
+  const user = interaction.options.getUser('target', true);
+  const duration = interaction.options.getString('duration', true);
+  const msDur = ms(duration);
+  if (!msDur) return interaction.reply({ content: 'Duração inválida.', ephemeral: true });
+  const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+  if (!member) return interaction.reply({ content: 'Membro não encontrado.', ephemeral: true });
+  await member.timeout(msDur, `Muted by ${interaction.user.id}`).catch(() => null);
+  await MuteModel.create({ guildId: interaction.guildId, userId: user.id, moderatorId: interaction.user.id, expiresAt: new Date(Date.now() + msDur) , reason: interaction.options.getString('reason') ?? 'Sem motivo' });
+  await interaction.reply({ content: `${user.tag} silenciado por ${duration}.`, ephemeral: true });
+}
+
+// === moderation-bot/src/index.ts ===
+import 'dotenv/config';
+import { Client, GatewayIntentBits, Collection } from 'discord.js';
+import mongoose from 'mongoose';
+import fs from 'fs';
+import path from 'path';
+import MuteModel from './models/Mute';
+const token = process.env.MODERATION_TOKEN;
+const mongo = process.env.MODERATION_MONGO_URI;
+if (!token || !mongo) throw new Error('env missing');
+const client: any = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages] });
+client.commands = new Collection();
+// load commands (compiled or ts)
+const cmdsDir = path.join(__dirname, 'commands');
+if (fs.existsSync(cmdsDir)) {
+  for (const f of fs.readdirSync(cmdsDir)) {
+    const full = path.join(cmdsDir, f);
+    const mod = require(full);
+    if (mod.data) client.commands.set(mod.data.name || mod.dataMute?.name, mod);
+  }
+}
+client.on('interactionCreate', async (interaction: any) => {
+  if (!interaction.isCommand()) return;
+  const cmd = client.commands.get(interaction.commandName);
+  if (!cmd) return;
+  try {
+    if (cmd.execute) await cmd.execute(interaction);
+    else if (cmd.executeMute) await cmd.executeMute(interaction);
+  } catch (e) { console.error(e); try { await interaction.reply({ content: 'Erro', ephemeral: true }); } catch {} }
+});
+mongoose.connect(mongo).then(() => console.log('mod mongo ok')).catch(console.error);
+setInterval(async () => {
+  const now = new Date();
+  const expired = await MuteModel.find({ expiresAt: { $lte: now } });
+  for (const m of expired) {
+    try {
+      const g = await client.guilds.fetch(m.guildId).catch(() => null);
+      if (!g) { await MuteModel.deleteOne({ _id: m._id }); continue; }
+      const mem = await g.members.fetch(m.userId).catch(() => null);
+      if (mem) await mem.timeout(null, 'Unmute expired').catch(() => null);
+      await MuteModel.deleteOne({ _id: m._id });
+    } catch (e) { console.error(e); }
+  }
+}, 30_000);
+client.login(token);
+
+// === ticket-bot/src/models/Ticket.ts ===
+import mongoose2, { Schema as Schema2 } from 'mongoose';
+const TicketSchema = new Schema2({
+  guildId: String,
+  channelId: String,
+  openerId: String,
+  status: { type: String, default: 'open' },
+  assignedTo: { type: String, default: null },
+  createdAt: { type: Date, default: Date.now },
+  closedAt: Date
+});
+export const TicketModel = mongoose2.models.Ticket || mongoose2.model('Ticket', TicketSchema);
+
+// === ticket-bot/src/index.ts ===
+import 'dotenv/config';
+import { Client as C2, GatewayIntentBits as G2, ChannelType as CT, PermissionsBitField as PBF } from 'discord.js';
+import mongoose3 from 'mongoose';
+import { TicketModel as TicketModel2 } from './models/Ticket';
+const ttoken = process.env.TICKET_TOKEN;
+const tmongo = process.env.TICKET_MONGO_URI;
+if (!ttoken || !tmongo) throw new Error('env missing ticket');
+const clientT: any = new C2({ intents: [G2.Guilds, G2.GuildMessages] });
+clientT.on('interactionCreate', async (i: any) => {
+  if (!i.isButton()) return;
+  if (i.customId === 'open_ticket') {
+    const guild = await clientT.guilds.fetch(i.guildId);
+    const ch = await guild.channels.create({
+      name: `ticket-${i.user.username}`.toLowerCase(),
+      type: CT.GuildText,
+      permissionOverwrites: [
+        { id: guild.roles.everyone, deny: [PBF.Flags.ViewChannel] },
+        { id: i.user.id, allow: [PBF.Flags.ViewChannel, PBF.Flags.SendMessages] }
+      ]
+    });
+    await TicketModel2.create({ guildId: i.guildId, channelId: ch.id, openerId: i.user.id });
+    await ch.send(`Ticket aberto por <@${i.user.id}>`);
+    await i.reply({ content: `Ticket criado: ${ch}`, ephemeral: true });
+  } else if (i.customId === 'close_ticket') {
+    const ch = i.channel;
+    const ticket = await TicketModel2.findOne({ channelId: ch.id });
+    if (!ticket) return i.reply({ content: 'Ticket não encontrado', ephemeral: true });
+    const msgs = await ch.messages.fetch({ limit: 100 });
+    const transcript = msgs.map((m:any)=>`[${new Date(m.createdTimestamp).toLocaleString()}] ${m.author.tag}: ${m.content}`).reverse().join('\n');
+    try { await (await clientT.users.fetch(ticket.openerId)).send(`Transcrição (${ch.name}):\n` + (transcript.slice(0,1900)||'vazio')); } catch {}
+    ticket.status = 'closed'; ticket.closedAt = new Date(); await ticket.save();
+    await ch.delete('closed').catch(()=>null);
+  }
+});
+mongoose3.connect(tmongo).then(()=>console.log('ticket mongo ok')).catch(console.error);
+clientT.login(ttoken);
+
+// === marketplace-bot/src/models/Listing.ts ===
+import mongoose4, { Schema as Schema4 } from 'mongoose';
+const ListingSchema = new Schema4({
+  guildId: String,
+  sellerId: String,
+  title: String,
+  price: Number,
+  description: { type: String, default: '' },
+  status: { type: String, default: 'active' },
+  createdAt: { type: Date, default: Date.now },
+  buyerId: { type: String, default: null }
+});
+export const Listing = mongoose4.models.Listing || mongoose4.model('Listing', ListingSchema);
+
+// === marketplace-bot/src/index.ts ===
+import 'dotenv/config';
+import { Client as C3, GatewayIntentBits as G3 } from 'discord.js';
+import mongoose5 from 'mongoose';
+import { Listing as ListingModel } from './models/Listing';
+const mtoken = process.env.MARKET_TOKEN;
+const mmongo = process.env.MARKET_MONGO_URI;
+if (!mtoken || !mmongo) throw new Error('env missing market');
+const clientM: any = new C3({ intents: [G3.Guilds, G3.GuildMessages] });
+clientM.on('interactionCreate', async (i:any) => {
+  if (!i.isCommand()) return;
+  const cmd = i.commandName;
+  try {
+    if (cmd === 'create_listing') {
+      const title = i.options.getString('title', true);
+      const price = i.options.getNumber('price', true);
+      const desc = i.options.getString('description') ?? '';
+      const L = await ListingModel.create({ guildId: i.guildId, sellerId: i.user.id, title, price, description: desc });
+      await i.reply({ content: `Anúncio criado: ${L._id}`, ephemeral: true });
+    } else if (cmd === 'listings') {
+      const items = await ListingModel.find({ guildId: i.guildId, status: 'active' }).limit(10);
+      if (!items.length) return i.reply({ content: 'Nenhum anúncio', ephemeral: true });
+      await i.reply({ content: items.map(x=>`${x._id}: ${x.title} - ${x.price}`).join('\n'), ephemeral: true });
+    } else if (cmd === 'buy') {
+      const id = i.options.getString('id', true);
+      const it = await ListingModel.findById(id);
+      if (!it || it.status !== 'active') return i.reply({ content: 'Inválido', ephemeral: true });
+      it.status = 'sold'; it.buyerId = i.user.id; await it.save();
+      await i.reply({ content: `Você comprou ${it.title}. Contate <@${it.sellerId}>`, ephemeral: true });
+    }
+  } catch (e) { console.error(e); await i.reply({ content: 'Erro', ephemeral: true }); }
+});
+mongoose5.connect(mmongo).then(()=>console.log('market mongo ok')).catch(console.error);
+clientM.login(mtoken);

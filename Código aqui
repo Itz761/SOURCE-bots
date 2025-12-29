@@ -1,208 +1,1981 @@
+estrutura do código:
 
-// === moderation-bot/src/models/Warning.ts ===
-import mongoose, { Schema } from 'mongoose';
-const WarningSchema = new Schema({
-  guildId: String,
-  userId: String,
-  moderatorId: String,
-  reason: { type: String, default: 'Sem motivo' },
-  createdAt: { type: Date, default: Date.now }
-});
-export default mongoose.models.Warning || mongoose.model('Warning', WarningSchema);
+moderation-bot/
+├── src/
+│   ├── commands/
+│   │   ├── moderation/
+│   │   └── utility/
+│   ├── events/
+│   ├── models/
+│   ├── utils/
+│   └── index.ts
+├── package.json
+├── tsconfig.json
+└── .env
 
-// === moderation-bot/src/models/Mute.ts ===
-import mongoose, { Schema } from 'mongoose';
-const MuteSchema = new Schema({
-  guildId: String,
-  userId: String,
-  moderatorId: String,
-  expiresAt: Date,
-  reason: { type: String, default: 'Sem motivo' },
-  createdAt: { type: Date, default: Date.now }
-});
-export default mongoose.models.Mute || mongoose.model('Mute', MuteSchema);
 
-// === moderation-bot/src/commands/warn.ts ===
-import { SlashCommandBuilder } from 'discord.js';
-import WarningModel from '../models/Warning';
-export const data = new SlashCommandBuilder()
-  .setName('warn')
-  .setDescription('Adiciona um aviso')
-  .addUserOption(o => o.setName('target').setDescription('Membro').setRequired(true))
-  .addStringOption(o => o.setName('reason').setDescription('Motivo'));
-export async function execute(interaction: any) {
-  if (!interaction.memberPermissions?.has('KickMembers')) return interaction.reply({ content: 'Sem permissão.', ephemeral: true });
-  const user = interaction.options.getUser('target', true);
-  const reason = interaction.options.getString('reason') ?? 'Sem motivo';
-  await WarningModel.create({ guildId: interaction.guildId, userId: user.id, moderatorId: interaction.user.id, reason });
-  await interaction.reply({ content: `Aviso aplicado em ${user.tag}`, ephemeral: true });
-}
+arquivo principal:
 
-// === moderation-bot/src/commands/mute.ts ===
-import { SlashCommandBuilder } from 'discord.js';
-import ms from 'ms';
-import MuteModel from '../models/Mute';
-export const dataMute = new SlashCommandBuilder()
-  .setName('mute')
-  .setDescription('Silencia um membro')
-  .addUserOption(o => o.setName('target').setDescription('Membro').setRequired(true))
-  .addStringOption(o => o.setName('duration').setDescription('Ex: 10m').setRequired(true))
-  .addStringOption(o => o.setName('reason').setDescription('Motivo'));
-export async function executeMute(interaction: any) {
-  if (!interaction.memberPermissions?.has('ModerateMembers')) return interaction.reply({ content: 'Sem permissão.', ephemeral: true });
-  const user = interaction.options.getUser('target', true);
-  const duration = interaction.options.getString('duration', true);
-  const msDur = ms(duration);
-  if (!msDur) return interaction.reply({ content: 'Duração inválida.', ephemeral: true });
-  const member = await interaction.guild.members.fetch(user.id).catch(() => null);
-  if (!member) return interaction.reply({ content: 'Membro não encontrado.', ephemeral: true });
-  await member.timeout(msDur, `Muted by ${interaction.user.id}`).catch(() => null);
-  await MuteModel.create({ guildId: interaction.guildId, userId: user.id, moderatorId: interaction.user.id, expiresAt: new Date(Date.now() + msDur) , reason: interaction.options.getString('reason') ?? 'Sem motivo' });
-  await interaction.reply({ content: `${user.tag} silenciado por ${duration}.`, ephemeral: true });
-}
-
-// === moderation-bot/src/index.ts ===
 import 'dotenv/config';
-import { Client, GatewayIntentBits, Collection } from 'discord.js';
+import { Client, GatewayIntentBits, Collection, REST, Routes, ActivityType } from 'discord.js';
 import mongoose from 'mongoose';
 import fs from 'fs';
 import path from 'path';
-import MuteModel from './models/Mute';
-const token = process.env.MODERATION_TOKEN;
-const mongo = process.env.MODERATION_MONGO_URI;
-if (!token || !mongo) throw new Error('env missing');
-const client: any = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages] });
-client.commands = new Collection();
-// load commands (compiled or ts)
-const cmdsDir = path.join(__dirname, 'commands');
-if (fs.existsSync(cmdsDir)) {
-  for (const f of fs.readdirSync(cmdsDir)) {
-    const full = path.join(cmdsDir, f);
-    const mod = require(full);
-    if (mod.data) client.commands.set(mod.data.name || mod.dataMute?.name, mod);
-  }
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const token = process.env.BOT_TOKEN;
+const clientId = process.env.CLIENT_ID;
+const guildId = process.env.GUILD_ID;
+const mongoUri = process.env.MONGO_URI;
+
+if (!token || !mongoUri || !clientId) {
+    throw new Error('Variáveis de ambiente faltando!');
 }
-client.on('interactionCreate', async (interaction: any) => {
-  if (!interaction.isCommand()) return;
-  const cmd = client.commands.get(interaction.commandName);
-  if (!cmd) return;
-  try {
-    if (cmd.execute) await cmd.execute(interaction);
-    else if (cmd.executeMute) await cmd.executeMute(interaction);
-  } catch (e) { console.error(e); try { await interaction.reply({ content: 'Erro', ephemeral: true }); } catch {} }
-});
-mongoose.connect(mongo).then(() => console.log('mod mongo ok')).catch(console.error);
-setInterval(async () => {
-  const now = new Date();
-  const expired = await MuteModel.find({ expiresAt: { $lte: now } });
-  for (const m of expired) {
-    try {
-      const g = await client.guilds.fetch(m.guildId).catch(() => null);
-      if (!g) { await MuteModel.deleteOne({ _id: m._id }); continue; }
-      const mem = await g.members.fetch(m.userId).catch(() => null);
-      if (mem) await mem.timeout(null, 'Unmute expired').catch(() => null);
-      await MuteModel.deleteOne({ _id: m._id });
-    } catch (e) { console.error(e); }
-  }
-}, 30_000);
-client.login(token);
 
-// === ticket-bot/src/models/Ticket.ts ===
-import mongoose2, { Schema as Schema2 } from 'mongoose';
-const TicketSchema = new Schema2({
-  guildId: String,
-  channelId: String,
-  openerId: String,
-  status: { type: String, default: 'open' },
-  assignedTo: { type: String, default: null },
-  createdAt: { type: Date, default: Date.now },
-  closedAt: Date
-});
-export const TicketModel = mongoose2.models.Ticket || mongoose2.model('Ticket', TicketSchema);
-
-// === ticket-bot/src/index.ts ===
-import 'dotenv/config';
-import { Client as C2, GatewayIntentBits as G2, ChannelType as CT, PermissionsBitField as PBF } from 'discord.js';
-import mongoose3 from 'mongoose';
-import { TicketModel as TicketModel2 } from './models/Ticket';
-const ttoken = process.env.TICKET_TOKEN;
-const tmongo = process.env.TICKET_MONGO_URI;
-if (!ttoken || !tmongo) throw new Error('env missing ticket');
-const clientT: any = new C2({ intents: [G2.Guilds, G2.GuildMessages] });
-clientT.on('interactionCreate', async (i: any) => {
-  if (!i.isButton()) return;
-  if (i.customId === 'open_ticket') {
-    const guild = await clientT.guilds.fetch(i.guildId);
-    const ch = await guild.channels.create({
-      name: `ticket-${i.user.username}`.toLowerCase(),
-      type: CT.GuildText,
-      permissionOverwrites: [
-        { id: guild.roles.everyone, deny: [PBF.Flags.ViewChannel] },
-        { id: i.user.id, allow: [PBF.Flags.ViewChannel, PBF.Flags.SendMessages] }
-      ]
-    });
-    await TicketModel2.create({ guildId: i.guildId, channelId: ch.id, openerId: i.user.id });
-    await ch.send(`Ticket aberto por <@${i.user.id}>`);
-    await i.reply({ content: `Ticket criado: ${ch}`, ephemeral: true });
-  } else if (i.customId === 'close_ticket') {
-    const ch = i.channel;
-    const ticket = await TicketModel2.findOne({ channelId: ch.id });
-    if (!ticket) return i.reply({ content: 'Ticket não encontrado', ephemeral: true });
-    const msgs = await ch.messages.fetch({ limit: 100 });
-    const transcript = msgs.map((m:any)=>`[${new Date(m.createdTimestamp).toLocaleString()}] ${m.author.tag}: ${m.content}`).reverse().join('\n');
-    try { await (await clientT.users.fetch(ticket.openerId)).send(`Transcrição (${ch.name}):\n` + (transcript.slice(0,1900)||'vazio')); } catch {}
-    ticket.status = 'closed'; ticket.closedAt = new Date(); await ticket.save();
-    await ch.delete('closed').catch(()=>null);
-  }
-});
-mongoose3.connect(tmongo).then(()=>console.log('ticket mongo ok')).catch(console.error);
-clientT.login(ttoken);
-
-// === marketplace-bot/src/models/Listing.ts ===
-import mongoose4, { Schema as Schema4 } from 'mongoose';
-const ListingSchema = new Schema4({
-  guildId: String,
-  sellerId: String,
-  title: String,
-  price: Number,
-  description: { type: String, default: '' },
-  status: { type: String, default: 'active' },
-  createdAt: { type: Date, default: Date.now },
-  buyerId: { type: String, default: null }
-});
-export const Listing = mongoose4.models.Listing || mongoose4.model('Listing', ListingSchema);
-
-// === marketplace-bot/src/index.ts ===
-import 'dotenv/config';
-import { Client as C3, GatewayIntentBits as G3 } from 'discord.js';
-import mongoose5 from 'mongoose';
-import { Listing as ListingModel } from './models/Listing';
-const mtoken = process.env.MARKET_TOKEN;
-const mmongo = process.env.MARKET_MONGO_URI;
-if (!mtoken || !mmongo) throw new Error('env missing market');
-const clientM: any = new C3({ intents: [G3.Guilds, G3.GuildMessages] });
-clientM.on('interactionCreate', async (i:any) => {
-  if (!i.isCommand()) return;
-  const cmd = i.commandName;
-  try {
-    if (cmd === 'create_listing') {
-      const title = i.options.getString('title', true);
-      const price = i.options.getNumber('price', true);
-      const desc = i.options.getString('description') ?? '';
-      const L = await ListingModel.create({ guildId: i.guildId, sellerId: i.user.id, title, price, description: desc });
-      await i.reply({ content: `Anúncio criado: ${L._id}`, ephemeral: true });
-    } else if (cmd === 'listings') {
-      const items = await ListingModel.find({ guildId: i.guildId, status: 'active' }).limit(10);
-      if (!items.length) return i.reply({ content: 'Nenhum anúncio', ephemeral: true });
-      await i.reply({ content: items.map(x=>`${x._id}: ${x.title} - ${x.price}`).join('\n'), ephemeral: true });
-    } else if (cmd === 'buy') {
-      const id = i.options.getString('id', true);
-      const it = await ListingModel.findById(id);
-      if (!it || it.status !== 'active') return i.reply({ content: 'Inválido', ephemeral: true });
-      it.status = 'sold'; it.buyerId = i.user.id; await it.save();
-      await i.reply({ content: `Você comprou ${it.title}. Contate <@${it.sellerId}>`, ephemeral: true });
+const client: any = new Client({
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildModeration,
+        GatewayIntentBits.MessageContent
+    ],
+    presence: {
+        activities: [{ name: 'Moderando o servidor', type: ActivityType.Watching }]
     }
-  } catch (e) { console.error(e); await i.reply({ content: 'Erro', ephemeral: true }); }
 });
-mongoose5.connect(mmongo).then(()=>console.log('market mongo ok')).catch(console.error);
-clientM.login(mtoken);
+
+client.commands = new Collection();
+
+// Carregar comandos
+async function loadCommands() {
+    const commands: any[] = [];
+    const commandsPath = path.join(__dirname, 'commands');
+    const commandFolders = fs.readdirSync(commandsPath);
+
+    for (const folder of commandFolders) {
+        const folderPath = path.join(commandsPath, folder);
+        const commandFiles = fs.readdirSync(folderPath).filter(file => file.endsWith('.ts') || file.endsWith('.js'));
+        
+        for (const file of commandFiles) {
+            const filePath = path.join(folderPath, file);
+            const command = await import(filePath);
+            
+            if ('data' in command && 'execute' in command) {
+                client.commands.set(command.data.name, command);
+                commands.push(command.data.toJSON());
+            }
+        }
+    }
+
+    // Registrar comandos
+    const rest = new REST({ version: '10' }).setToken(token);
+    
+    try {
+        console.log(`Atualizando ${commands.length} comandos...`);
+        
+        if (guildId) {
+            // Comandos somente para guild específica (desenvolvimento)
+            await rest.put(
+                Routes.applicationGuildCommands(clientId, guildId),
+                { body: commands }
+            );
+            console.log(`Comandos registrados para a guild: ${guildId}`);
+        } else {
+            // Comandos globais
+            await rest.put(
+                Routes.applicationCommands(clientId),
+                { body: commands }
+            );
+            console.log('Comandos registrados globalmente');
+        }
+    } catch (error) {
+        console.error(error);
+    }
+}
+
+// Conectar ao MongoDB
+mongoose.connect(mongoUri)
+    .then(() => console.log('✅ Conectado ao MongoDB'))
+    .catch(err => {
+        console.error('❌ Erro ao conectar ao MongoDB:', err);
+        process.exit(1);
+    });
+
+// Eventos
+const eventsPath = path.join(__dirname, 'events');
+const eventFiles = fs.readdirSync(eventsPath).filter(file => file.endsWith('.ts') || file.endsWith('.js'));
+
+for (const file of eventFiles) {
+    const filePath = path.join(eventsPath, file);
+    const event = await import(filePath);
+    
+    if (event.once) {
+        client.once(event.name, (...args) => event.execute(...args));
+    } else {
+        client.on(event.name, (...args) => event.execute(...args));
+    }
+}
+
+// Iniciar bot
+client.login(token)
+    .then(() => {
+        console.log(`✅ ${client.user?.tag} está online!`);
+        loadCommands();
+    })
+    .catch(console.error);
+
+
+modelos do mongoDB:
+
+import mongoose, { Schema, Document } from 'mongoose';
+
+// Modelo de Warning
+export interface IWarning extends Document {
+    guildId: string;
+    userId: string;
+    moderatorId: string;
+    reason: string;
+    createdAt: Date;
+}
+
+const WarningSchema = new Schema<IWarning>({
+    guildId: { type: String, required: true },
+    userId: { type: String, required: true },
+    moderatorId: { type: String, required: true },
+    reason: { type: String, default: 'Sem motivo fornecido' },
+    createdAt: { type: Date, default: Date.now }
+});
+
+// Modelo de Mute
+export interface IMute extends Document {
+    guildId: string;
+    userId: string;
+    moderatorId: string;
+    reason: string;
+    expiresAt: Date;
+    createdAt: Date;
+    active: boolean;
+}
+
+const MuteSchema = new Schema<IMute>({
+    guildId: { type: String, required: true },
+    userId: { type: String, required: true },
+    moderatorId: { type: String, required: true },
+    reason: { type: String, default: 'Sem motivo fornecido' },
+    expiresAt: { type: Date, required: true },
+    createdAt: { type: Date, default: Date.now },
+    active: { type: Boolean, default: true }
+});
+
+// Modelo de Ban
+export interface IBan extends Document {
+    guildId: string;
+    userId: string;
+    moderatorId: string;
+    reason: string;
+    expiresAt?: Date;
+    createdAt: Date;
+    active: boolean;
+}
+
+const BanSchema = new Schema<IBan>({
+    guildId: { type: String, required: true },
+    userId: { type: String, required: true },
+    moderatorId: { type: String, required: true },
+    reason: { type: String, default: 'Sem motivo fornecido' },
+    expiresAt: { type: Date },
+    createdAt: { type: Date, default: Date.now },
+    active: { type: Boolean, default: true }
+});
+
+// Modelo de Logs
+export interface ILog extends Document {
+    guildId: string;
+    action: string;
+    targetId: string;
+    moderatorId: string;
+    reason?: string;
+    details?: any;
+    createdAt: Date;
+}
+
+const LogSchema = new Schema<ILog>({
+    guildId: { type: String, required: true },
+    action: { type: String, required: true },
+    targetId: { type: String, required: true },
+    moderatorId: { type: String, required: true },
+    reason: { type: String },
+    details: { type: Schema.Types.Mixed },
+    createdAt: { type: Date, default: Date.now }
+});
+
+export const Warning = mongoose.models.Warning || mongoose.model<IWarning>('Warning', WarningSchema);
+export const Mute = mongoose.models.Mute || mongoose.model<IMute>('Mute', MuteSchema);
+export const Ban = mongoose.models.Ban || mongoose.model<IBan>('Ban', BanSchema);
+export const Log = mongoose.models.Log || mongoose.model<ILog>('Log', LogSchema);
+
+
+comando moderação ( warn):
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction } from 'discord.js';
+import { Warning, Log } from '../../models';
+
+export const data = new SlashCommandBuilder()
+    .setName('warn')
+    .setDescription('Aplica um aviso a um membro')
+    .addUserOption(option =>
+        option.setName('membro')
+            .setDescription('Membro para avisar')
+            .setRequired(true))
+    .addStringOption(option =>
+        option.setName('motivo')
+            .setDescription('Motivo do aviso')
+            .setRequired(false))
+    .addBooleanOption(option =>
+        option.setName('privado')
+            .setDescription('Enviar mensagem privada ao membro?')
+            .setRequired(false))
+    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const member = interaction.options.getMember('membro');
+    const reason = interaction.options.getString('motivo') || 'Sem motivo fornecido';
+    const sendDM = interaction.options.getBoolean('privado') || false;
+
+    if (!member) {
+        return interaction.editReply('❌ Membro não encontrado.');
+    }
+
+    if (member.user.bot) {
+        return interaction.editReply('❌ Não posso avisar bots.');
+    }
+
+    if (member.user.id === interaction.user.id) {
+        return interaction.editReply('❌ Você não pode se avisar.');
+    }
+
+    try {
+        // Criar warning
+        const warning = await Warning.create({
+            guildId: interaction.guildId!,
+            userId: member.user.id,
+            moderatorId: interaction.user.id,
+            reason: reason
+        });
+
+        // Registrar log
+        await Log.create({
+            guildId: interaction.guildId!,
+            action: 'WARN',
+            targetId: member.user.id,
+            moderatorId: interaction.user.id,
+            reason: reason,
+            details: { warningId: warning._id }
+        });
+
+        // Enviar DM se solicitado
+        if (sendDM) {
+            try {
+                const dmEmbed = new EmbedBuilder()
+                    .setColor(0xFFA500)
+                    .setTitle('⚠️ Você recebeu um aviso')
+                    .setDescription(`No servidor **${interaction.guild?.name}**`)
+                    .addFields(
+                        { name: 'Motivo', value: reason },
+                        { name: 'Moderador', value: `<@${interaction.user.id}>` },
+                        { name: 'Data', value: `<t:${Math.floor(Date.now() / 1000)}:F>` }
+                    )
+                    .setFooter({ text: `ID do Aviso: ${warning._id}` })
+                    .setTimestamp();
+
+                await member.send({ embeds: [dmEmbed] });
+            } catch (dmError) {
+                console.log('Não foi possível enviar DM para o membro');
+            }
+        }
+
+        // Embed de resposta
+        const embed = new EmbedBuilder()
+            .setColor(0x00FF00)
+            .setTitle('✅ Aviso Aplicado')
+            .addFields(
+                { name: 'Membro', value: `<@${member.user.id}> (${member.user.tag})`, inline: true },
+                { name: 'Moderador', value: `<@${interaction.user.id}>`, inline: true },
+                { name: 'Motivo', value: reason },
+                { name: 'ID do Aviso', value: `\`${warning._id}\``, inline: true }
+            )
+            .setTimestamp();
+
+        await interaction.editReply({ embeds: [embed] });
+
+        // Enviar para canal de logs se configurado
+        // (Implementar sistema de config depois)
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao aplicar o aviso.');
+    }
+}
+
+moderação comando (mute)
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction } from 'discord.js';
+import ms from 'ms';
+import { Mute, Log } from '../../models';
+
+export const data = new SlashCommandBuilder()
+    .setName('mute')
+    .setDescription('Silencia um membro por tempo determinado')
+    .addUserOption(option =>
+        option.setName('membro')
+            .setDescription('Membro para silenciar')
+            .setRequired(true))
+    .addStringOption(option =>
+        option.setName('duracao')
+            .setDescription('Duração do mute (ex: 10m, 1h, 1d)')
+            .setRequired(true))
+    .addStringOption(option =>
+        option.setName('motivo')
+            .setDescription('Motivo do mute')
+            .setRequired(false))
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const member = interaction.options.getMember('membro');
+    const duration = interaction.options.getString('duracao', true);
+    const reason = interaction.options.getString('motivo') || 'Sem motivo fornecido';
+
+    if (!member) {
+        return interaction.editReply('❌ Membro não encontrado.');
+    }
+
+    if (member.user.bot) {
+        return interaction.editReply('❌ Não posso silenciar bots.');
+    }
+
+    if (!member.moderatable) {
+        return interaction.editReply('❌ Não tenho permissão para silenciar este membro.');
+    }
+
+    // Converter duração
+    const msDuration = ms(duration);
+    if (!msDuration || msDuration < 10000 || msDuration > 2419200000) { // Min 10s, Max 28d
+        return interaction.editReply('❌ Duração inválida! Use: 10m, 1h, 1d, etc (máximo 28 dias).');
+    }
+
+    const expiresAt = new Date(Date.now() + msDuration);
+
+    try {
+        // Aplicar timeout
+        await member.timeout(msDuration, `Mute por ${interaction.user.tag}: ${reason}`);
+
+        // Registrar no banco
+        const mute = await Mute.create({
+            guildId: interaction.guildId!,
+            userId: member.user.id,
+            moderatorId: interaction.user.id,
+            reason: reason,
+            expiresAt: expiresAt
+        });
+
+        // Registrar log
+        await Log.create({
+            guildId: interaction.guildId!,
+            action: 'MUTE',
+            targetId: member.user.id,
+            moderatorId: interaction.user.id,
+            reason: reason,
+            details: {
+                duration: duration,
+                expiresAt: expiresAt,
+                muteId: mute._id
+            }
+        });
+
+        // Embed de resposta
+        const embed = new EmbedBuilder()
+            .setColor(0xFFA500)
+            .setTitle('🔇 Membro Silenciado')
+            .addFields(
+                { name: 'Membro', value: `<@${member.user.id}> (${member.user.tag})`, inline: true },
+                { name: 'Moderador', value: `<@${interaction.user.id}>`, inline: true },
+                { name: 'Duração', value: `\`${duration}\``, inline: true },
+                { name: 'Expira em', value: `<t:${Math.floor(expiresAt.getTime() / 1000)}:R>`, inline: true },
+                { name: 'Motivo', value: reason },
+                { name: 'ID do Mute', value: `\`${mute._id}\``, inline: true }
+            )
+            .setTimestamp();
+
+        await interaction.editReply({ embeds: [embed] });
+
+        // Enviar DM ao membro
+        try {
+            const dmEmbed = new EmbedBuilder()
+                .setColor(0xFFA500)
+                .setTitle('🔇 Você foi silenciado')
+                .setDescription(`No servidor **${interaction.guild?.name}**`)
+                .addFields(
+                    { name: 'Duração', value: `\`${duration}\`` },
+                    { name: 'Expira em', value: `<t:${Math.floor(expiresAt.getTime() / 1000)}:R>` },
+                    { name: 'Motivo', value: reason },
+                    { name: 'Moderador', value: `<@${interaction.user.id}>` }
+                )
+                .setFooter({ text: 'Entre em contato com a moderação se achar que houve um erro' })
+                .setTimestamp();
+
+            await member.send({ embeds: [dmEmbed] });
+        } catch (dmError) {
+            // Ignora erro de DM
+        }
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao silenciar o membro.');
+    }
+}
+
+comando moderação (ban)
+
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction } from 'discord.js';
+import { Ban, Log } from '../../models';
+
+export const data = new SlashCommandBuilder()
+    .setName('ban')
+    .setDescription('Bane um membro do servidor')
+    .addUserOption(option =>
+        option.setName('membro')
+            .setDescription('Membro para banir')
+            .setRequired(true))
+    .addStringOption(option =>
+        option.setName('motivo')
+            .setDescription('Motivo do banimento')
+            .setRequired(false))
+    .addIntegerOption(option =>
+        option.setName('dias')
+            .setDescription('Dias de mensagens para deletar (0-7)')
+            .setRequired(false)
+            .setMinValue(0)
+            .setMaxValue(7))
+    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const user = interaction.options.getUser('membro', true);
+    const reason = interaction.options.getString('motivo') || 'Sem motivo fornecido';
+    const deleteDays = interaction.options.getInteger('dias') || 0;
+
+    // Verificar se o usuário já está banido
+    const bans = await interaction.guild!.bans.fetch();
+    if (bans.has(user.id)) {
+        return interaction.editReply('❌ Este usuário já está banido.');
+    }
+
+    // Verificar se é um bot tentando banir outro bot
+    if (user.bot && interaction.user.bot) {
+        return interaction.editReply('❌ Bots não podem banir outros bots.');
+    }
+
+    try {
+        // Banir o usuário
+        await interaction.guild!.members.ban(user, {
+            reason: `Ban por ${interaction.user.tag}: ${reason}`,
+            deleteMessageSeconds: deleteDays * 86400 // Converter dias para segundos
+        });
+
+        // Registrar no banco
+        const ban = await Ban.create({
+            guildId: interaction.guildId!,
+            userId: user.id,
+            moderatorId: interaction.user.id,
+            reason: reason
+        });
+
+        // Registrar log
+        await Log.create({
+            guildId: interaction.guildId!,
+            action: 'BAN',
+            targetId: user.id,
+            moderatorId: interaction.user.id,
+            reason: reason,
+            details: {
+                deleteDays: deleteDays,
+                banId: ban._id
+            }
+        });
+
+        // Embed de resposta
+        const embed = new EmbedBuilder()
+            .setColor(0xFF0000)
+            .setTitle('🚫 Membro Banido')
+            .addFields(
+                { name: 'Usuário', value: `${user.tag} (${user.id})`, inline: true },
+                { name: 'Moderador', value: `<@${interaction.user.id}>`, inline: true },
+                { name: 'Motivo', value: reason },
+                { name: 'Mensagens deletadas', value: `${deleteDays} dias`, inline: true },
+                { name: 'ID do Ban', value: `\`${ban._id}\``, inline: true }
+            )
+            .setTimestamp();
+
+        await interaction.editReply({ embeds: [embed] });
+
+        // Tentar enviar DM ao usuário
+        try {
+            const dmEmbed = new EmbedBuilder()
+                .setColor(0xFF0000)
+                .setTitle('🚫 Você foi banido')
+                .setDescription(`Do servidor **${interaction.guild?.name}**`)
+                .addFields(
+                    { name: 'Motivo', value: reason },
+                    { name: 'Moderador', value: `<@${interaction.user.id}>` },
+                    { name: 'Data', value: `<t:${Math.floor(Date.now() / 1000)}:F>` }
+                )
+                .setFooter({ text: 'Entre em contato com a moderação para apelação' })
+                .setTimestamp();
+
+            await user.send({ embeds: [dmEmbed] });
+        } catch (dmError) {
+            // Ignora erro de DM
+        }
+
+    } catch (error) {
+        console.error(error);
+        
+        if (error instanceof Error) {
+            if (error.message.includes('Missing Permissions')) {
+                await interaction.editReply('❌ Não tenho permissão para banir este membro.');
+            } else if (error.message.includes('Unknown Member')) {
+                await interaction.editReply('❌ Este usuário não está no servidor.');
+            } else {
+                await interaction.editReply('❌ Ocorreu um erro ao banir o membro.');
+            }
+        } else {
+            await interaction.editReply('❌ Ocorreu um erro desconhecido.');
+        }
+    }
+}
+
+
+comando moderação (kick)
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction } from 'discord.js';
+import { Log } from '../../models';
+
+export const data = new SlashCommandBuilder()
+    .setName('kick')
+    .setDescription('Expulsa um membro do servidor')
+    .addUserOption(option =>
+        option.setName('membro')
+            .setDescription('Membro para expulsar')
+            .setRequired(true))
+    .addStringOption(option =>
+        option.setName('motivo')
+            .setDescription('Motivo da expulsão')
+            .setRequired(false))
+    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const member = interaction.options.getMember('membro');
+    const reason = interaction.options.getString('motivo') || 'Sem motivo fornecido';
+
+    if (!member) {
+        return interaction.editReply('❌ Membro não encontrado.');
+    }
+
+    if (!member.kickable) {
+        return interaction.editReply('❌ Não posso expulsar este membro.');
+    }
+
+    if (member.user.id === interaction.user.id) {
+        return interaction.editReply('❌ Você não pode se expulsar.');
+    }
+
+    try {
+        // Registrar log antes de expulsar
+        await Log.create({
+            guildId: interaction.guildId!,
+            action: 'KICK',
+            targetId: member.user.id,
+            moderatorId: interaction.user.id,
+            reason: reason
+        });
+
+        // Expulsar o membro
+        await member.kick(`Kick por ${interaction.user.tag}: ${reason}`);
+
+        // Embed de resposta
+        const embed = new EmbedBuilder()
+            .setColor(0xFF9900)
+            .setTitle('👢 Membro Expulso')
+            .addFields(
+                { name: 'Membro', value: `${member.user.tag} (${member.user.id})`, inline: true },
+                { name: 'Moderador', value: `<@${interaction.user.id}>`, inline: true },
+                { name: 'Motivo', value: reason }
+            )
+            .setTimestamp();
+
+        await interaction.editReply({ embeds: [embed] });
+
+        // Tentar enviar DM
+        try {
+            const dmEmbed = new EmbedBuilder()
+                .setColor(0xFF9900)
+                .setTitle('👢 Você foi expulso')
+                .setDescription(`Do servidor **${interaction.guild?.name}**`)
+                .addFields(
+                    { name: 'Motivo', value: reason },
+                    { name: 'Moderador', value: `<@${interaction.user.id}>` }
+                )
+                .setFooter({ text: 'Você pode reentrar se tiver um convite válido' })
+                .setTimestamp();
+
+            await member.send({ embeds: [dmEmbed] });
+        } catch (dmError) {
+            // Ignora erro de DM
+        }
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao expulsar o membro.');
+    }
+}
+
+comando moderação ( clear)
+
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction, TextChannel } from 'discord.js';
+import { Log } from '../../models';
+
+export const data = new SlashCommandBuilder()
+    .setName('limpar')
+    .setDescription('Limpa mensagens do canal')
+    .addIntegerOption(option =>
+        option.setName('quantidade')
+            .setDescription('Número de mensagens para limpar (1-100)')
+            .setRequired(true)
+            .setMinValue(1)
+            .setMaxValue(100))
+    .addUserOption(option =>
+        option.setName('usuario')
+            .setDescription('Limpar mensagens apenas de um usuário específico')
+            .setRequired(false))
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const amount = interaction.options.getInteger('quantidade', true);
+    const user = interaction.options.getUser('usuario');
+    const channel = interaction.channel as TextChannel;
+
+    if (!channel) {
+        return interaction.editReply('❌ Este comando só pode ser usado em canais de texto.');
+    }
+
+    try {
+        let deletedCount = 0;
+        
+        if (user) {
+            // Limpar mensagens de um usuário específico
+            let messages = await channel.messages.fetch({ limit: 100 });
+            messages = messages.filter(msg => msg.author.id === user.id);
+            
+            if (messages.size > 0) {
+                const toDelete = messages.first(Math.min(amount, messages.size));
+                const deleted = await channel.bulkDelete(toDelete, true);
+                deletedCount = deleted.size;
+            }
+        } else {
+            // Limpar mensagens gerais
+            const deleted = await channel.bulkDelete(amount, true);
+            deletedCount = deleted.size;
+        }
+
+        // Registrar log
+        await Log.create({
+            guildId: interaction.guildId!,
+            action: 'CLEAR',
+            targetId: user?.id || 'ALL',
+            moderatorId: interaction.user.id,
+            reason: `Limpeza de mensagens`,
+            details: {
+                channel: channel.name,
+                amount: amount,
+                deleted: deletedCount
+            }
+        });
+
+        // Embed de resposta
+        const embed = new EmbedBuilder()
+            .setColor(0x00FF00)
+            .setTitle('🧹 Mensagens Limpas')
+            .addFields(
+                { name: 'Quantidade', value: `${deletedCount}/${amount}`, inline: true },
+                { name: 'Canal', value: `<#${channel.id}>`, inline: true },
+                user ? { name: 'Filtro', value: `<@${user.id}>`, inline: true } : 
+                       { name: 'Filtro', value: 'Todas', inline: true }
+            )
+            .setFooter({ text: `Por ${interaction.user.tag}` })
+            .setTimestamp();
+
+        await interaction.editReply({ embeds: [embed] });
+
+        // Auto-deletar mensagem após 5 segundos
+        setTimeout(async () => {
+            try {
+                await interaction.deleteReply();
+            } catch (error) {
+                // Ignora erro
+            }
+        }, 5000);
+
+    } catch (error) {
+        console.error(error);
+        
+        if (error instanceof Error) {
+            if (error.message.includes('You can only bulk delete messages that are under 14 days old')) {
+                await interaction.editReply('❌ Só posso deletar mensagens com menos de 14 dias. Use menos quantidade ou delete manualmente.');
+            } else {
+                await interaction.editReply('❌ Ocorreu um erro ao limpar mensagens.');
+            }
+        }
+    }
+}
+
+verificação de warn
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction } from 'discord.js';
+import { Warning } from '../../models';
+
+export const data = new SlashCommandBuilder()
+    .setName('avisos')
+    .setDescription('Ver avisos de um membro')
+    .addUserOption(option =>
+        option.setName('membro')
+            .setDescription('Membro para ver avisos')
+            .setRequired(true))
+    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const user = interaction.options.getUser('membro', true);
+    
+    try {
+        // Buscar avisos do membro
+        const warnings = await Warning.find({
+            guildId: interaction.guildId,
+            userId: user.id
+        }).sort({ createdAt: -1 }).limit(10);
+
+        if (warnings.length === 0) {
+            return interaction.editReply(`✅ <@${user.id}> não possui avisos.`);
+        }
+
+        // Calcular total e criar lista
+        const totalWarnings = warnings.length;
+        const warningList = warnings.map((warn, index) => {
+            return `**${index + 1}.** ${warn.reason}\n└─ Por <@${warn.moderatorId}> • <t:${Math.floor(warn.createdAt.getTime() / 1000)}:R>`;
+        }).join('\n\n');
+
+        // Embed de resposta
+        const embed = new EmbedBuilder()
+            .setColor(0xFFA500)
+            .setTitle(`⚠️ Avisos de ${user.username}`)
+            .setThumbnail(user.displayAvatarURL({ size: 256 }))
+            .addFields(
+                { name: 'Total de Avisos', value: `${totalWarnings}`, inline: true },
+                { name: 'Últimos 10 Avisos', value: warningList }
+            )
+            .setFooter({ text: `ID do Usuário: ${user.id}` })
+            .setTimestamp();
+
+        await interaction.editReply({ embeds: [embed] });
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao buscar avisos.');
+    }
+}
+
+comando moderação (unmute)
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction } from 'discord.js';
+import { Mute, Log } from '../../models';
+
+export const data = new SlashCommandBuilder()
+    .setName('unmute')
+    .setDescription('Remove o mute de um membro')
+    .addUserOption(option =>
+        option.setName('membro')
+            .setDescription('Membro para desmutar')
+            .setRequired(true))
+    .addStringOption(option =>
+        option.setName('motivo')
+            .setDescription('Motivo do unmute')
+            .setRequired(false))
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const member = interaction.options.getMember('membro');
+    const reason = interaction.options.getString('motivo') || 'Sem motivo fornecido';
+
+    if (!member) {
+        return interaction.editReply('❌ Membro não encontrado.');
+    }
+
+    if (!member.isCommunicationDisabled()) {
+        return interaction.editReply('❌ Este membro não está mutado.');
+    }
+
+    try {
+        // Remover timeout
+        await member.timeout(null, `Unmute por ${interaction.user.tag}: ${reason}`);
+
+        // Atualizar registro no banco
+        await Mute.findOneAndUpdate(
+            {
+                guildId: interaction.guildId,
+                userId: member.user.id,
+                active: true
+            },
+            {
+                active: false,
+                expiresAt: new Date()
+            },
+            { sort: { createdAt: -1 } }
+        );
+
+        // Registrar log
+        await Log.create({
+            guildId: interaction.guildId!,
+            action: 'UNMUTE',
+            targetId: member.user.id,
+            moderatorId: interaction.user.id,
+            reason: reason
+        });
+
+        // Embed de resposta
+        const embed = new EmbedBuilder()
+            .setColor(0x00FF00)
+            .setTitle('🔊 Membro Desmutado')
+            .addFields(
+                { name: 'Membro', value: `<@${member.user.id}> (${member.user.tag})`, inline: true },
+                { name: 'Moderador', value: `<@${interaction.user.id}>`, inline: true },
+                { name: 'Motivo', value: reason }
+            )
+            .setTimestamp();
+
+        await interaction.editReply({ embeds: [embed] });
+
+        // Enviar DM
+        try {
+            const dmEmbed = new EmbedBuilder()
+                .setColor(0x00FF00)
+                .setTitle('🔊 Seu mute foi removido')
+                .setDescription(`No servidor **${interaction.guild?.name}**`)
+                .addFields(
+                    { name: 'Motivo', value: reason },
+                    { name: 'Moderador', value: `<@${interaction.user.id}>` }
+                )
+                .setTimestamp();
+
+            await member.send({ embeds: [dmEmbed] });
+        } catch (dmError) {
+            // Ignora erro de DM
+        }
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao desmutar o membro.');
+    }
+}
+
+evento de reday 
+
+import { Events, Client } from 'discord.js';
+import { Mute } from '../models';
+
+export const name = Events.ClientReady;
+export const once = true;
+
+export async function execute(client: Client) {
+    console.log(`✅ Logado como ${client.user?.tag}`);
+    
+    // Iniciar verificação de mutes expirados
+    setInterval(async () => {
+        try {
+            const now = new Date();
+            const expiredMutes = await Mute.find({
+                expiresAt: { $lte: now },
+                active: true
+            });
+
+            for (const mute of expiredMutes) {
+                try {
+                    const guild = await client.guilds.fetch(mute.guildId);
+                    const member = await guild.members.fetch(mute.userId).catch(() => null);
+                    
+                    if (member && member.isCommunicationDisabled()) {
+                        await member.timeout(null, 'Mute expirado automaticamente');
+                    }
+                    
+                    mute.active = false;
+                    await mute.save();
+                    
+                    console.log(`Mute expirado removido: ${mute.userId} em ${guild.name}`);
+                } catch (error) {
+                    console.error(`Erro ao processar mute expirado:`, error);
+                }
+            }
+        } catch (error) {
+            console.error('Erro no intervalo de verificação de mutes:', error);
+        }
+    }, 30000); // Verificar a cada 30 segundos
+}
+
+evento de interação:
+
+import { Events, Interaction, EmbedBuilder } from 'discord.js';
+
+export const name = Events.InteractionCreate;
+
+export async function execute(interaction: Interaction) {
+    if (!interaction.isChatInputCommand()) return;
+
+    const client = interaction.client as any;
+    const command = client.commands.get(interaction.commandName);
+
+    if (!command) {
+        console.error(`Comando ${interaction.commandName} não encontrado.`);
+        return;
+    }
+
+    try {
+        await command.execute(interaction);
+    } catch (error) {
+        console.error(`Erro executando comando ${interaction.commandName}:`, error);
+        
+        const errorEmbed = new EmbedBuilder()
+            .setColor(0xFF0000)
+            .setTitle('❌ Erro ao executar comando')
+            .setDescription('Ocorreu um erro inesperado ao executar este comando.')
+            .setTimestamp();
+
+        if (interaction.replied || interaction.deferred) {
+            await interaction.followUp({ embeds: [errorEmbed], ephemeral: true });
+        } else {
+            await interaction.reply({ embeds: [errorEmbed], ephemeral: true });
+        }
+    }
+}
+
+PACKAGE.json
+
+{
+  "name": "moderation-bot",
+  "version": "1.0.0",
+  "description": "Bot de Moderação para Discord com MongoDB",
+  "main": "dist/index.js",
+  "scripts": {
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "deploy": "npm run build && npm start"
+  },
+  "dependencies": {
+    "discord.js": "^14.14.1",
+    "dotenv": "^16.3.1",
+    "mongoose": "^8.0.3",
+    "ms": "^2.1.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.5",
+    "@types/ms": "^0.7.34",
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.3"
+  },
+  "type": "module"
+}
+
+
+.env
+
+# Discord
+BOT_TOKEN=seu_token_do_bot_aqui
+CLIENT_ID=seu_client_id_aqui
+GUILD_ID=seu_guild_id_aqui # Opcional, para desenvolvimento
+
+# MongoDB
+MONGO_URI=mongodb://localhost:27017/moderation-bot
+
+
+tsconfig.json
+
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "lib": ["ES2022"],
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "moduleResolution": "node",
+    "allowSyntheticDefaultImports": true
+  },
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "dist"]
+}
+
+
+agora a parte 2 do bot ( ticket)
+
+
+estrutura:
+
+ticket-bot/
+├── src/
+│   ├── commands/
+│   ├── events/
+│   ├── models/
+│   ├── buttons/
+│   └── index.ts
+├── package.json
+├── tsconfig.json
+└── .env
+
+arquivo principal:
+import 'dotenv/config';
+import { Client, GatewayIntentBits, Collection, REST, Routes, ActivityType, Partials } from 'discord.js';
+import mongoose from 'mongoose';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const token = process.env.TICKET_TOKEN;
+const clientId = process.env.TICKET_CLIENT_ID;
+const guildId = process.env.TICKET_GUILD_ID;
+const mongoUri = process.env.TICKET_MONGO_URI;
+
+if (!token || !mongoUri || !clientId) {
+    throw new Error('Variáveis de ambiente faltando!');
+}
+
+const client: any = new Client({
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.DirectMessages
+    ],
+    partials: [Partials.Channel, Partials.Message, Partials.User],
+    presence: {
+        activities: [{ name: 'Tickets de Suporte', type: ActivityType.Watching }]
+    }
+});
+
+client.commands = new Collection();
+client.buttons = new Collection();
+
+// Carregar comandos
+async function loadCommands() {
+    const commands: any[] = [];
+    const commandsPath = path.join(__dirname, 'commands');
+    
+    if (fs.existsSync(commandsPath)) {
+        const commandFiles = fs.readdirSync(commandsPath).filter(file => file.endsWith('.ts') || file.endsWith('.js'));
+        
+        for (const file of commandFiles) {
+            const filePath = path.join(commandsPath, file);
+            const command = await import(filePath);
+            
+            if ('data' in command && 'execute' in command) {
+                client.commands.set(command.data.name, command);
+                commands.push(command.data.toJSON());
+            }
+        }
+    }
+
+    // Carregar botões
+    const buttonsPath = path.join(__dirname, 'buttons');
+    if (fs.existsSync(buttonsPath)) {
+        const buttonFiles = fs.readdirSync(buttonsPath).filter(file => file.endsWith('.ts') || file.endsWith('.js'));
+        
+        for (const file of buttonFiles) {
+            const filePath = path.join(buttonsPath, file);
+            const button = await import(filePath);
+            
+            if ('customId' in button && 'execute' in button) {
+                client.buttons.set(button.customId, button);
+            }
+        }
+    }
+
+    // Registrar comandos
+    const rest = new REST({ version: '10' }).setToken(token);
+    
+    try {
+        console.log(`Atualizando ${commands.length} comandos...`);
+        
+        if (guildId) {
+            await rest.put(
+                Routes.applicationGuildCommands(clientId, guildId),
+                { body: commands }
+            );
+            console.log(`Comandos registrados para a guild: ${guildId}`);
+        } else {
+            await rest.put(
+                Routes.applicationCommands(clientId),
+                { body: commands }
+            );
+            console.log('Comandos registrados globalmente');
+        }
+    } catch (error) {
+        console.error(error);
+    }
+}
+
+// Conectar ao MongoDB
+mongoose.connect(mongoUri)
+    .then(() => console.log('✅ Conectado ao MongoDB (Tickets)'))
+    .catch(err => {
+        console.error('❌ Erro ao conectar ao MongoDB:', err);
+        process.exit(1);
+    });
+
+// Carregar eventos
+const eventsPath = path.join(__dirname, 'events');
+const eventFiles = fs.readdirSync(eventsPath).filter(file => file.endsWith('.ts') || file.endsWith('.js'));
+
+for (const file of eventFiles) {
+    const filePath = path.join(eventsPath, file);
+    const event = await import(filePath);
+    
+    if (event.once) {
+        client.once(event.name, (...args) => event.execute(...args, client));
+    } else {
+        client.on(event.name, (...args) => event.execute(...args, client));
+    }
+}
+
+// Iniciar bot
+client.login(token)
+    .then(() => {
+        console.log(`✅ ${client.user?.tag} está online!`);
+        loadCommands();
+    })
+    .catch(console.error);
+
+
+modelos: 
+import mongoose, { Schema, Document } from 'mongoose';
+
+export interface ITicket extends Document {
+    guildId: string;
+    channelId: string;
+    openerId: string;
+    claimedBy?: string;
+    category: string;
+    status: 'open' | 'closed' | 'claimed';
+    createdAt: Date;
+    closedAt?: Date;
+    transcript?: string;
+    messages: Array<{
+        userId: string;
+        username: string;
+        content: string;
+        timestamp: Date;
+        attachments?: string[];
+    }>;
+}
+
+const TicketSchema = new Schema<ITicket>({
+    guildId: { type: String, required: true, index: true },
+    channelId: { type: String, required: true, unique: true },
+    openerId: { type: String, required: true },
+    claimedBy: { type: String },
+    category: { type: String, default: 'general' },
+    status: { 
+        type: String, 
+        enum: ['open', 'closed', 'claimed'], 
+        default: 'open' 
+    },
+    createdAt: { type: Date, default: Date.now },
+    closedAt: { type: Date },
+    transcript: { type: String },
+    messages: [{
+        userId: String,
+        username: String,
+        content: String,
+        timestamp: Date,
+        attachments: [String]
+    }]
+});
+
+export const Ticket = mongoose.models.Ticket || mongoose.model<ITicket>('Ticket', TicketSchema);
+
+comando setup
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChatInputCommandInteraction, ChannelType } from 'discord.js';
+
+export const data = new SlashCommandBuilder()
+    .setName('setup-ticket')
+    .setDescription('Configura o sistema de tickets')
+    .addChannelOption(option =>
+        option.setName('canal')
+            .setDescription('Canal para enviar o painel de tickets')
+            .addChannelTypes(ChannelType.GuildText)
+            .setRequired(true))
+    .addStringOption(option =>
+        option.setName('categorias')
+            .setDescription('Categorias separadas por vírgula (ex: Suporte,Report,Bug)')
+            .setRequired(false))
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const channel = interaction.options.getChannel('canal', true);
+    const categoriesInput = interaction.options.getString('categorias') || 'Suporte,Report,Bug';
+    const categories = categoriesInput.split(',').map(cat => cat.trim());
+
+    if (categories.length > 5) {
+        return interaction.editReply('❌ Máximo de 5 categorias permitidas.');
+    }
+
+    try {
+        // Criar embed do painel
+        const embed = new EmbedBuilder()
+            .setColor(0x5865F2)
+            .setTitle('🎫 Sistema de Tickets')
+            .setDescription('Clique em um dos botões abaixo para abrir um ticket.\n\n**Categorias disponíveis:**')
+            .addFields(
+                categories.map(cat => ({
+                    name: `📌 ${cat}`,
+                    value: `Clique no botão "${cat}" para abrir um ticket desta categoria`,
+                    inline: false
+                }))
+            )
+            .setFooter({ text: 'Suporte • Resposta em até 24h' })
+            .setTimestamp();
+
+        // Criar botões
+        const rows = [];
+        for (let i = 0; i < categories.length; i += 5) {
+            const row = new ActionRowBuilder<ButtonBuilder>();
+            const slice = categories.slice(i, i + 5);
+            
+            slice.forEach(cat => {
+                row.addComponents(
+                    new ButtonBuilder()
+                        .setCustomId(`create_ticket_${cat.toLowerCase()}`)
+                        .setLabel(cat)
+                        .setStyle(ButtonStyle.Primary)
+                        .setEmoji('🎫')
+                );
+            });
+            
+            rows.push(row);
+        }
+
+        // Botão de informações
+        const infoRow = new ActionRowBuilder<ButtonBuilder>()
+            .addComponents(
+                new ButtonBuilder()
+                    .setCustomId('ticket_info')
+                    .setLabel('Como usar tickets?')
+                    .setStyle(ButtonStyle.Secondary)
+                    .setEmoji('❓')
+            );
+
+        rows.push(infoRow);
+
+        // Enviar mensagem
+        await (channel as any).send({ embeds: [embed], components: rows });
+        
+        await interaction.editReply('✅ Sistema de tickets configurado com sucesso!');
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao configurar o sistema.');
+    }
+}
+
+criar ticket:
+
+import { ButtonInteraction, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, PermissionFlagsBits } from 'discord.js';
+import { Ticket } from '../models/Ticket';
+
+export const customId = /create_ticket_.+/;
+
+export async function execute(interaction: ButtonInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const category = interaction.customId.replace('create_ticket_', '');
+    const guild = interaction.guild!;
+    const user = interaction.user;
+
+    // Verificar se já tem ticket aberto
+    const existingTicket = await Ticket.findOne({
+        guildId: guild.id,
+        openerId: user.id,
+        status: 'open'
+    });
+
+    if (existingTicket) {
+        return interaction.editReply({
+            content: `❌ Você já tem um ticket aberto: <#${existingTicket.channelId}>\nFeche-o antes de abrir outro.`
+        });
+    }
+
+    try {
+        // Criar categoria se não existir
+        let ticketCategory = guild.channels.cache.find(
+            c => c.type === ChannelType.GuildCategory && c.name.toLowerCase().includes('tickets')
+        );
+
+        if (!ticketCategory) {
+            ticketCategory = await guild.channels.create({
+                name: '🎫 Tickets',
+                type: ChannelType.GuildCategory,
+                permissionOverwrites: [
+                    {
+                        id: guild.id,
+                        deny: [PermissionFlagsBits.ViewChannel]
+                    }
+                ]
+            });
+        }
+
+        // Criar canal do ticket
+        const ticketChannel = await guild.channels.create({
+            name: `ticket-${user.username}`,
+            type: ChannelType.GuildText,
+            parent: ticketCategory.id,
+            permissionOverwrites: [
+                {
+                    id: guild.id,
+                    deny: [PermissionFlagsBits.ViewChannel]
+                },
+                {
+                    id: user.id,
+                    allow: [
+                        PermissionFlagsBits.ViewChannel,
+                        PermissionFlagsBits.SendMessages,
+                        PermissionFlagsBits.ReadMessageHistory,
+                        PermissionFlagsBits.AttachFiles
+                    ]
+                },
+                {
+                    id: interaction.client.user!.id,
+                    allow: [
+                        PermissionFlagsBits.ViewChannel,
+                        PermissionFlagsBits.SendMessages,
+                        PermissionFlagsBits.ManageChannels,
+                        PermissionFlagsBits.ManageMessages
+                    ]
+                }
+            ]
+        });
+
+        // Criar registro no banco
+        const ticket = await Ticket.create({
+            guildId: guild.id,
+            channelId: ticketChannel.id,
+            openerId: user.id,
+            category: category,
+            status: 'open'
+        });
+
+        // Embed do ticket
+        const embed = new EmbedBuilder()
+            .setColor(0x5865F2)
+            .setTitle(`🎫 Ticket de ${user.username}`)
+            .setDescription(`**Categoria:** ${category}\n**Aberto por:** <@${user.id}>\n**Data:** <t:${Math.floor(Date.now() / 1000)}:F>`)
+            .addFields(
+                { name: '📋 Instruções', value: '• Descreva seu problema detalhadamente\n• Aguarde a resposta da equipe\n• Use `/close` para fechar o ticket', inline: false },
+                { name: '⏱️ Tempo de Resposta', value: 'Nossa equipe responderá em até 24h', inline: false }
+            )
+            .setFooter({ text: `ID: ${ticket._id}` })
+            .setTimestamp();
+
+        // Botões do ticket
+        const row = new ActionRowBuilder<ButtonBuilder>()
+            .addComponents(
+                new ButtonBuilder()
+                    .setCustomId('claim_ticket')
+                    .setLabel('Reivindicar')
+                    .setStyle(ButtonStyle.Success)
+                    .setEmoji('👤'),
+                new ButtonBuilder()
+                    .setCustomId('close_ticket')
+                    .setLabel('Fechar Ticket')
+                    .setStyle(ButtonStyle.Danger)
+                    .setEmoji('🔒'),
+                new ButtonBuilder()
+                    .setCustomId('add_user')
+                    .setLabel('Adicionar Pessoa')
+                    .setStyle(ButtonStyle.Secondary)
+                    .setEmoji('➕')
+            );
+
+        // Mensagem inicial
+        await ticketChannel.send({
+            content: `<@${user.id}> Bem-vindo ao seu ticket!`,
+            embeds: [embed],
+            components: [row]
+        });
+
+        await interaction.editReply(`✅ Ticket criado: ${ticketChannel}`);
+
+        // Enviar DM de confirmação
+        try {
+            const dmEmbed = new EmbedBuilder()
+                .setColor(0x5865F2)
+                .setTitle('🎫 Ticket Criado')
+                .setDescription(`Seu ticket foi criado com sucesso no servidor **${guild.name}**`)
+                .addFields(
+                    { name: 'Canal', value: `${ticketChannel}`, inline: true },
+                    { name: 'Categoria', value: category, inline: true },
+                    { name: 'ID do Ticket', value: `\`${ticket._id}\``, inline: false }
+                )
+                .setFooter({ text: 'Você receberá uma cópia da conversa quando o ticket for fechado' })
+                .setTimestamp();
+
+            await user.send({ embeds: [dmEmbed] });
+        } catch (dmError) {
+            // Ignora erro de DM
+        }
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao criar o ticket.');
+    }
+}
+fechar ticket:
+
+import { ButtonInteraction, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle } from 'discord.js';
+import { Ticket } from '../models/Ticket';
+
+export const customId = 'close_ticket';
+
+export async function execute(interaction: ButtonInteraction) {
+    // Verificar permissões
+    const ticket = await Ticket.findOne({ channelId: interaction.channelId });
+    
+    if (!ticket) {
+        return interaction.reply({ content: '❌ Ticket não encontrado.', ephemeral: true });
+    }
+
+    const isOpener = ticket.openerId === interaction.user.id;
+    const isStaff = interaction.memberPermissions?.has('ManageMessages') || false;
+
+    if (!isOpener && !isStaff) {
+        return interaction.reply({ 
+            content: '❌ Apenas o criador do ticket ou staff podem fechá-lo.', 
+            ephemeral: true 
+        });
+    }
+
+    // Criar modal para motivo
+    const modal = new ModalBuilder()
+        .setCustomId('close_ticket_modal')
+        .setTitle('Fechar Ticket');
+
+    const reasonInput = new TextInputBuilder()
+        .setCustomId('close_reason')
+        .setLabel('Motivo do fechamento')
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder('Descreva o motivo do fechamento...')
+        .setRequired(false)
+        .setMaxLength(500);
+
+    const actionRow = new ActionRowBuilder<TextInputBuilder>().addComponents(reasonInput);
+    modal.addComponents(actionRow);
+
+    await interaction.showModal(modal);
+}
+
+reinvindicar ticket:
+
+import { ButtonInteraction, EmbedBuilder } from 'discord.js';
+import { Ticket } from '../models/Ticket';
+
+export const customId = 'claim_ticket';
+
+export async function execute(interaction: ButtonInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const ticket = await Ticket.findOne({ channelId: interaction.channelId });
+    
+    if (!ticket) {
+        return interaction.editReply('❌ Ticket não encontrado.');
+    }
+
+    if (ticket.status !== 'open') {
+        return interaction.editReply('❌ Este ticket não está aberto.');
+    }
+
+    if (ticket.claimedBy) {
+        return interaction.editReply(`❌ Este ticket já foi reivindicado por <@${ticket.claimedBy}>.`);
+    }
+
+    try {
+        // Atualizar ticket
+        ticket.claimedBy = interaction.user.id;
+        ticket.status = 'claimed';
+        await ticket.save();
+
+        // Atualizar permissões do canal
+        const channel = interaction.channel;
+        if (channel?.isTextBased()) {
+            await channel.permissionOverwrites.create(interaction.user.id, {
+                ViewChannel: true,
+                SendMessages: true,
+                ReadMessageHistory: true
+            });
+
+            // Notificar no canal
+            const embed = new EmbedBuilder()
+                .setColor(0x00FF00)
+                .setTitle('👤 Ticket Reivindicado')
+                .setDescription(`<@${interaction.user.id}> reivindicou este ticket.`)
+                .addFields(
+                    { name: 'Responsável', value: `<@${interaction.user.id}>`, inline: true },
+                    { name: 'Hora', value: `<t:${Math.floor(Date.now() / 1000)}:R>`, inline: true }
+                )
+                .setFooter({ text: 'O responsável agora ajudará com seu problema' })
+                .setTimestamp();
+
+            await channel.send({ embeds: [embed] });
+        }
+
+        await interaction.editReply('✅ Ticket reivindicado com sucesso!');
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao reivindicar o ticket.');
+    }
+}
+
+adicionar usuário:
+
+import { SlashCommandBuilder, PermissionFlagsBits, ChatInputCommandInteraction, EmbedBuilder } from 'discord.js';
+import { Ticket } from '../models/Ticket';
+
+export const data = new SlashCommandBuilder()
+    .setName('adduser')
+    .setDescription('Adiciona um usuário ao ticket atual')
+    .addUserOption(option =>
+        option.setName('usuario')
+            .setDescription('Usuário para adicionar ao ticket')
+            .setRequired(true))
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const user = interaction.options.getUser('usuario', true);
+    const ticket = await Ticket.findOne({ channelId: interaction.channelId });
+
+    if (!ticket) {
+        return interaction.editReply('❌ Este comando só pode ser usado em tickets.');
+    }
+
+    if (ticket.status === 'closed') {
+        return interaction.editReply('❌ Este ticket está fechado.');
+    }
+
+    try {
+        // Adicionar permissões
+        await interaction.channel!.permissionOverwrites.create(user.id, {
+            ViewChannel: true,
+            SendMessages: true,
+            ReadMessageHistory: true,
+            AttachFiles: true
+        });
+
+        // Notificar no canal
+        const embed = new EmbedBuilder()
+            .setColor(0x00FF00)
+            .setTitle('➕ Usuário Adicionado')
+            .setDescription(`<@${user.id}> foi adicionado ao ticket por <@${interaction.user.id}>`)
+            .setTimestamp();
+
+        await interaction.channel!.send({ 
+            content: `<@${user.id}> bem-vindo ao ticket!`,
+            embeds: [embed] 
+        });
+
+        await interaction.editReply(`✅ <@${user.id}> foi adicionado ao ticket.`);
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao adicionar o usuário.');
+    }
+}
+
+remover usuário:
+
+import { SlashCommandBuilder, PermissionFlagsBits, ChatInputCommandInteraction, EmbedBuilder } from 'discord.js';
+import { Ticket } from '../models/Ticket';
+
+export const data = new SlashCommandBuilder()
+    .setName('removeuser')
+    .setDescription('Remove um usuário do ticket atual')
+    .addUserOption(option =>
+        option.setName('usuario')
+            .setDescription('Usuário para remover do ticket')
+            .setRequired(true))
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const user = interaction.options.getUser('usuario', true);
+    const ticket = await Ticket.findOne({ channelId: interaction.channelId });
+
+    if (!ticket) {
+        return interaction.editReply('❌ Este comando só pode ser usado em tickets.');
+    }
+
+    if (user.id === ticket.openerId) {
+        return interaction.editReply('❌ Não pode remover o criador do ticket.');
+    }
+
+    try {
+        // Remover permissões
+        await interaction.channel!.permissionOverwrites.delete(user.id);
+
+        // Notificar no canal
+        const embed = new EmbedBuilder()
+            .setColor(0xFF0000)
+            .setTitle('➖ Usuário Removido')
+            .setDescription(`<@${user.id}> foi removido do ticket por <@${interaction.user.id}>`)
+            .setTimestamp();
+
+        await interaction.channel!.send({ embeds: [embed] });
+        await interaction.editReply(`✅ <@${user.id}> foi removido do ticket.`);
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao remover o usuário.');
+    }
+}
+
+evento modal:
+
+import { Events, ModalSubmitInteraction, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
+import { Ticket } from '../models/Ticket';
+
+export const name = Events.ModalSubmit;
+
+export async function execute(interaction: ModalSubmitInteraction) {
+    if (!interaction.isModalSubmit()) return;
+
+    if (interaction.customId === 'close_ticket_modal') {
+        await interaction.deferReply({ ephemeral: true });
+
+        const reason = interaction.fields.getTextInputValue('close_reason') || 'Sem motivo fornecido';
+        const ticket = await Ticket.findOne({ channelId: interaction.channelId });
+
+        if (!ticket) {
+            return interaction.editReply('❌ Ticket não encontrado.');
+        }
+
+        try {
+            // Salvar mensagens para transcrição
+            const messages = await interaction.channel!.messages.fetch({ limit: 100 });
+            const transcript = Array.from(messages.values())
+                .reverse()
+                .map(msg => {
+                    const date = new Date(msg.createdTimestamp).toLocaleString('pt-BR');
+                    const attachments = msg.attachments.size > 0 
+                        ? ` [${msg.attachments.size} anexo(s)]` 
+                        : '';
+                    return `[${date}] ${msg.author.tag}: ${msg.content}${attachments}`;
+                })
+                .join('\n');
+
+            // Atualizar ticket
+            ticket.status = 'closed';
+            ticket.closedAt = new Date();
+            ticket.transcript = transcript;
+            await ticket.save();
+
+            // Embed de fechamento
+            const embed = new EmbedBuilder()
+                .setColor(0xFF0000)
+                .setTitle('🔒 Ticket Fechado')
+                .setDescription(`Este ticket foi fechado por <@${interaction.user.id}>`)
+                .addFields(
+                    { name: 'Motivo', value: reason || 'Não especificado' },
+                    { name: 'Duração', value: `<t:${Math.floor(ticket.createdAt.getTime() / 1000)}:R>`, inline: true },
+                    { name: 'Mensagens', value: `${messages.size}`, inline: true }
+                )
+                .setFooter({ text: `Ticket ID: ${ticket._id}` })
+                .setTimestamp();
+
+            // Botão para reabrir
+            const row = new ActionRowBuilder<ButtonBuilder>()
+                .addComponents(
+                    new ButtonBuilder()
+                        .setCustomId('reopen_ticket')
+                        .setLabel('Reabrir Ticket')
+                        .setStyle(ButtonStyle.Success)
+                        .setEmoji('🔓')
+                );
+
+            // Enviar mensagem final
+            await interaction.channel!.send({ embeds: [embed], components: [row] });
+
+            // Enviar transcrição por DM
+            try {
+                const opener = await interaction.client.users.fetch(ticket.openerId);
+                const transcriptEmbed = new EmbedBuilder()
+                    .setColor(0x5865F2)
+                    .setTitle('📄 Transcrição do Ticket')
+                    .setDescription(`Ticket fechado em **${interaction.guild?.name}**`)
+                    .addFields(
+                        { name: 'ID do Ticket', value: `\`${ticket._id}\``, inline: true },
+                        { name: 'Categoria', value: ticket.category, inline: true },
+                        { name: 'Fechado por', value: `<@${interaction.user.id}>`, inline: true },
+                        { name: 'Motivo', value: reason || 'Não especificado' },
+                        { name: 'Transcrição', value: '```' + transcript.substring(0, 1800) + '```' }
+                    )
+                    .setFooter({ text: 'Esta é uma cópia da conversa do seu ticket' })
+                    .setTimestamp();
+
+                await opener.send({ embeds: [transcriptEmbed] });
+            } catch (dmError) {
+                console.log('Não foi possível enviar transcrição por DM');
+            }
+
+            // Remover permissões de todos (exceto staff)
+            const channel = interaction.channel!;
+            await channel.permissionOverwrites.edit(ticket.openerId, { ViewChannel: false });
+            
+            // Manter apenas staff com acesso
+            const overwrites = channel.permissionOverwrites.cache;
+            for (const [id, overwrite] of overwrites) {
+                if (id !== interaction.guildId && id !== interaction.client.user!.id) {
+                    if (overwrite.allow.has('ManageMessages')) {
+                        // Manter staff
+                        continue;
+                    }
+                    await channel.permissionOverwrites.delete(id);
+                }
+            }
+
+            await interaction.editReply('✅ Ticket fechado com sucesso!');
+
+        } catch (error) {
+            console.error(error);
+            await interaction.editReply('❌ Ocorreu um erro ao fechar o ticket.');
+        }
+    }
+}
+
+evento de criar interação:
+
+import { Events, Interaction } from 'discord.js';
+
+export const name = Events.InteractionCreate;
+
+export async function execute(interaction: Interaction, client: any) {
+    // Comandos slash
+    if (interaction.isChatInputCommand()) {
+        const command = client.commands.get(interaction.commandName);
+        if (!command) return;
+
+        try {
+            await command.execute(interaction);
+        } catch (error) {
+            console.error(error);
+            await interaction.reply({ 
+                content: '❌ Ocorreu um erro ao executar este comando.', 
+                ephemeral: true 
+            });
+        }
+    }
+
+    // Botões
+    if (interaction.isButton()) {
+        const button = Array.from(client.buttons.entries()).find(([key, value]: [string, any]) => {
+            if (key instanceof RegExp) {
+                return key.test(interaction.customId);
+            }
+            return key === interaction.customId;
+        });
+
+        if (button) {
+            const buttonModule = button[1];
+            try {
+                await buttonModule.execute(interaction);
+            } catch (error) {
+                console.error(error);
+                await interaction.reply({ 
+                    content: '❌ Ocorreu um erro ao processar este botão.', 
+                    ephemeral: true 
+                });
+            }
+        }
+    }
+}
+
+comando de ver tickets:
+
+import { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChatInputCommandInteraction } from 'discord.js';
+import { Ticket } from '../models/Ticket';
+
+export const data = new SlashCommandBuilder()
+    .setName('tickets')
+    .setDescription('Ver tickets do servidor')
+    .addSubcommand(subcommand =>
+        subcommand
+            .setName('ativos')
+            .setDescription('Ver tickets ativos'))
+    .addSubcommand(subcommand =>
+        subcommand
+            .setName('usuario')
+            .setDescription('Ver tickets de um usuário')
+            .addUserOption(option =>
+                option.setName('usuario')
+                    .setDescription('Usuário para ver tickets')
+                    .setRequired(true)))
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages);
+
+export async function execute(interaction: ChatInputCommandInteraction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const subcommand = interaction.options.getSubcommand();
+
+    try {
+        if (subcommand === 'ativos') {
+            // Tickets ativos
+            const activeTickets = await Ticket.find({
+                guildId: interaction.guildId,
+                status: { $in: ['open', 'claimed'] }
+            }).sort({ createdAt: -1 }).limit(10);
+
+            if (activeTickets.length === 0) {
+                return interaction.editReply('✅ Não há tickets ativos no momento.');
+            }
+
+            const embed = new EmbedBuilder()
+                .setColor(0x5865F2)
+                .setTitle('🎫 Tickets Ativos')
+                .setDescription(`Total: ${activeTickets.length}`);
+
+            activeTickets.forEach(ticket => {
+                const statusEmoji = {
+                    'open': '🟢',
+                    'claimed': '🟡',
+                    'closed': '🔴'
+                }[ticket.status];
+
+                embed.addFields({
+                    name: `${statusEmoji} ${ticket.category}`,
+                    value: `**Criador:** <@${ticket.openerId}>\n**Canal:** <#${ticket.channelId}>\n**Status:** ${ticket.status}\n**Aberto:** <t:${Math.floor(ticket.createdAt.getTime() / 1000)}:R>`,
+                    inline: true
+                });
+            });
+
+            await interaction.editReply({ embeds: [embed] });
+
+        } else if (subcommand === 'usuario') {
+            // Tickets do usuário
+            const user = interaction.options.getUser('usuario', true);
+            
+            const userTickets = await Ticket.find({
+                guildId: interaction.guildId,
+                openerId: user.id
+            }).sort({ createdAt: -1 }).limit(5);
+
+            if (userTickets.length === 0) {
+                return interaction.editReply(`✅ <@${user.id}> não possui tickets.`);
+            }
+
+            const embed = new EmbedBuilder()
+                .setColor(0x5865F2)
+                .setTitle(`🎫 Tickets de ${user.username}`)
+                .setThumbnail(user.displayAvatarURL({ size: 256 }));
+
+            userTickets.forEach(ticket => {
+                const statusEmoji = {
+                    'open': '🟢',
+                    'claimed': '🟡',
+                    'closed': '🔴'
+                }[ticket.status];
+
+                embed.addFields({
+                    name: `${statusEmoji} ${ticket.category}`,
+                    value: `**Canal:** <#${ticket.channelId}>\n**Status:** ${ticket.status}\n**Aberto:** <t:${Math.floor(ticket.createdAt.getTime() / 1000)}:R>\n**ID:** \`${ticket._id}\``,
+                    inline: true
+                });
+            });
+
+            await interaction.editReply({ embeds: [embed] });
+        }
+
+    } catch (error) {
+        console.error(error);
+        await interaction.editReply('❌ Ocorreu um erro ao buscar tickets.');
+    }
+}
+
+PACKAGE.json:
+
+{
+  "name": "ticket-bot",
+  "version": "1.0.0",
+  "description": "Sistema de Tickets para Discord",
+  "main": "dist/index.js",
+  "scripts": {
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "deploy": "npm run build && npm start"
+  },
+  "dependencies": {
+    "discord.js": "^14.14.1",
+    "dotenv": "^16.3.1",
+    "mongoose": "^8.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.5",
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.3"
+  },
+  "type": "module"
+}
+
+.env:
+
+# Discord
+TICKET_TOKEN=seu_token_do_bot_aqui
+TICKET_CLIENT_ID=seu_client_id_aqui
+TICKET_GUILD_ID=seu_guild_id_aqui
+
+# MongoDB
+TICKET_MONGO_URI=mongodb://localhost:27017/ticket-bot
